@@ -1,0 +1,11 @@
+; Copy to docmost_sync.ini (next to docmost_sync.py) and fill in. Keep the real file out of git: it points at a password.
+[docmost]
+url = http://docmost.example:3000
+; a Docmost user without two-factor login that may edit in the space (a separate "bot" user is cleanest)
+email = bot@example.org
+; the password in its own file (chmod 600), or: password = ...
+password_file = ~/.docmost-pw
+; the space's slug or name (python3 docmost_sync.py spaces lists them)
+space = network
+; false for a self-signed certificate
+verify_tls = true

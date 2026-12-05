@@ -1,0 +1,4 @@
+docmost_sync.ini
+.docmost-pages.json
+.docmost-pages.json.tmp
+__pycache__/

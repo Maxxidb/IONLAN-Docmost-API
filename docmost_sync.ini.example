@@ -9,3 +9,9 @@ password_file = ~/.docmost-pw
 space = network
 ; false for a self-signed certificate
 verify_tls = true
+; Mattermost incoming webhook (Integrations > Incoming Webhooks): a message for every change; empty = no messages
+mattermost_url =
+; optional: post in another channel than the webhook's own (the webhook must allow it)
+mattermost_channel =
+; the name the messages show
+mattermost_username = Docmost

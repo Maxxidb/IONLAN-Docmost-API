@@ -8,9 +8,15 @@ normal Docmost account, then create / replace / read pages in Markdown. Python 3
     python3 docmost_sync.py push IONLAN-IPs-and-ports.md   # file -> Docmost page (made the first time, replaced after)
     python3 docmost_sync.py pull IONLAN-IPs-and-ports.md   # Docmost page -> file (the edits made in Docmost)
     python3 docmost_sync.py url  IONLAN-IPs-and-ports.md   # the page's link
+    python3 docmost_sync.py check IONLAN-IPs-and-ports.md  # edited in Docmost since we last looked? -> Mattermost
+
+Mattermost: with a Mattermost incoming webhook set (mattermost_url), every push that changes the page posts a message
+(the page link, who, the changed lines), and `check` posts every edit made in Docmost itself, once. Docmost (free
+edition) sends no webhooks of its own, so run `check` from cron, e.g. every 5 minutes:
+    */5 * * * *  cd /opt/docmost-sync && python3 docmost_sync.py check /srv/docs/*.md
 
 Settings: docmost_sync.ini next to this script (see below), or the environment variables DOCMOST_URL, DOCMOST_EMAIL,
-DOCMOST_PASSWORD (or DOCMOST_PASSWORD_FILE), DOCMOST_SPACE; command-line options win over both.
+DOCMOST_PASSWORD (or DOCMOST_PASSWORD_FILE), DOCMOST_SPACE, DOCMOST_MATTERMOST_URL; command-line options win.
 
     [docmost]
     url = http://docmost.example:3000
@@ -18,6 +24,9 @@ DOCMOST_PASSWORD (or DOCMOST_PASSWORD_FILE), DOCMOST_SPACE; command-line options
     password_file = ~/.docmost-pw    ; or: password = ...
     space = network                  ; the space's slug or name
     verify_tls = true                ; false for a self-signed certificate
+    mattermost_url = https://chat.example.org/hooks/xxxxxxxx   ; incoming webhook (empty = no messages)
+    mattermost_channel =             ; optional: another channel than the webhook's own
+    mattermost_username = Docmost    ; the name the messages show
 
 The page title is the file's first "# " heading (it is not repeated in the page body); pull puts it back.
 Which file is which page is kept in .docmost-pages.json next to the file.
@@ -27,10 +36,13 @@ Nobody's work is overwritten without asking: push stops when the page was edited
 """
 import argparse
 import configparser
+import difflib
+import getpass
 import hashlib
 import json
 import os
 import re
+import socket
 import ssl
 import sys
 import urllib.error
@@ -46,7 +58,7 @@ class DocmostError(Exception):
 
 # ------------------------------------------------------------------ settings
 def settings(args):
-    ini = configparser.ConfigParser()
+    ini = configparser.ConfigParser(inline_comment_prefixes=(";",), interpolation=None)   # "value   ; comment"
     ini.read(args.config or os.path.join(HERE, "docmost_sync.ini"), encoding="utf-8")
     sec = ini["docmost"] if ini.has_section("docmost") else {}
 
@@ -55,7 +67,11 @@ def settings(args):
 
     s = {"url": pick("url", args.url).rstrip("/"), "email": pick("email", args.email),
          "password": pick("password"), "space": pick("space", args.space),
-         "verify_tls": str(sec.get("verify_tls", "true")).lower() not in ("false", "no", "0", "off")}
+         "verify_tls": str(sec.get("verify_tls", "true")).lower() not in ("false", "no", "0", "off"),
+         "mattermost_url": "" if args.no_notify else pick("mattermost_url"),
+         "mattermost_channel": pick("mattermost_channel"),
+         "mattermost_username": pick("mattermost_username") or "Docmost",
+         "by": args.by or os.environ.get("DOCMOST_BY") or f"{getpass.getuser()}@{socket.gethostname()}"}
     pw_file = pick("password_file")
     if not s["password"] and pw_file:
         with open(os.path.expanduser(pw_file), encoding="utf-8") as f:
@@ -161,6 +177,47 @@ class Docmost:
                                            "format": "markdown", "operation": "replace"})
 
 
+# ------------------------------------------------------------------ Mattermost
+def changes(old, new, limit=20):
+    """The changed lines of old -> new: (added, removed, the first `limit` as +/- lines, how many more)."""
+    lines = [ln for ln in difflib.unified_diff((old or "").strip().splitlines(), (new or "").strip().splitlines(),
+                                               n=0, lineterm="")
+             if ln[:1] in "+-" and not ln.startswith(("+++", "---")) and ln[1:].strip()]   # blank lines: no news
+    added = sum(1 for ln in lines if ln.startswith("+"))
+    return added, len(lines) - added, lines[:limit], max(0, len(lines) - limit)
+
+
+def change_message(icon, title, url, what, old, new):
+    added, removed, shown, more = changes(old, new)
+    text = f"{icon} **[{title}]({url})** {what} (+{added} / -{removed} lines)"
+    if shown:                                     # ``` in a line would end the code block
+        text += "\n```diff\n" + "\n".join(ln[:200].replace("```", "'''") for ln in shown)
+        text += (f"\n… and {more} more changed lines" if more else "") + "\n```"
+    return text
+
+
+def notify(s, text):
+    """Post to the Mattermost incoming webhook (when set). A Mattermost problem never stops the sync: only a warning."""
+    if not s.get("mattermost_url"):
+        return
+    body = {"text": text, "username": s["mattermost_username"]}
+    if s.get("mattermost_channel"):
+        body["channel"] = s["mattermost_channel"]
+    req = urllib.request.Request(s["mattermost_url"], data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json"})
+    try:
+        ctx = None if s.get("verify_tls", True) else ssl._create_unverified_context()
+        urllib.request.urlopen(req, timeout=15, context=ctx).close()
+    except (urllib.error.URLError, OSError) as e:
+        print(f"docmost_sync: warning: Mattermost message not sent: {getattr(e, 'reason', e)}", file=sys.stderr)
+
+
+def editor(page):
+    """Who last changed the page in Docmost."""
+    who = page.get("lastUpdatedBy") or {}
+    return who.get("name") or who.get("email") or "someone"
+
+
 # ------------------------------------------------------------------ the file <-> page
 def split_title(text, fallback):
     """'# Title\\n\\nbody' -> ('Title', 'body'); no first heading: the file name is the title."""
@@ -204,11 +261,13 @@ def push(dm, s, path, args):
     state, key = load_state(state_path), os.path.basename(path)
     known = state.get(key) or {}
     page = dm.page(known["pageId"]) if known.get("pageId") else None
+    old, old_title = "", None                   # the page before this push (for the Mattermost message)
 
     if page:
         if not args.force and known.get("remote") and digest(page.get("content") or "") != known["remote"]:
             raise DocmostError(f"{title!r} was edited in Docmost since the last sync: pull first "
                                f"(or push --force to overwrite those edits)")
+        old, old_title = page.get("content") or "", page.get("title")
         dm.replace(page["id"], title, body)
         what = "updated"
     else:
@@ -218,16 +277,24 @@ def push(dm, s, path, args):
             raise DocmostError(f"the space already has a page {title!r} that this file is not linked to: "
                                f"push --force replaces it, push --new makes a second one")
         if found:
+            prev = dm.page(found["id"]) or {}
+            old, old_title = prev.get("content") or "", prev.get("title")
             dm.replace(found["id"], title, body)
             page, what = {"id": found["id"]}, "replaced"
         else:
             page, what = dm.create(space["id"], title, body, args.parent), "created"
 
     page = dm.page(page["id"])                  # as Docmost keeps it, to see later edits made there
-    state[key] = {"pageId": page["id"], "title": title, "remote": digest(page.get("content") or ""),
-                  "local": digest(text), "url": page_url(s["url"], page)}
+    new = page.get("content") or ""
+    state[key] = {"pageId": page["id"], "title": title, "remote": digest(new), "local": digest(text),
+                  "url": page_url(s["url"], page), "seen": digest(new), "seen_text": new}
     save_state(state_path, state)
-    print(f"{what}: {title} -> {state[key]['url']}")
+    url = state[key]["url"]
+    print(f"{what}: {title} -> {url}")
+    if what == "created":
+        notify(s, f"📄 **[{title}]({url})** created in Docmost by {s['by']} ({len(new.strip().splitlines())} lines)")
+    elif digest(old) != digest(new) or old_title != title:
+        notify(s, change_message("📝", title, url, f"updated from the file by {s['by']}", old, new))
 
 
 def pull(dm, s, path, args):
@@ -247,15 +314,49 @@ def pull(dm, s, path, args):
     text = (f"# {title}\n\n" if title else "") + (page.get("content") or "").strip() + "\n"
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
-    known.update(title=title, remote=digest(page.get("content") or ""), local=digest(text), url=page_url(s["url"], page))
+    new = page.get("content") or ""
+    known.update(title=title, remote=digest(new), local=digest(text), url=page_url(s["url"], page),
+                 seen=digest(new), seen_text=new)
     save_state(state_path, state)
     print(f"pulled: {title} -> {path}")
 
 
+def check(dm, s, path, args):
+    """Was the page edited in Docmost since we last saw it (push, pull or check)? Then tell Mattermost, once.
+    The file is not touched, and push still asks for a pull first."""
+    state_path = os.path.join(os.path.dirname(os.path.abspath(path)), STATE_NAME)
+    state, key = load_state(state_path), os.path.basename(path)
+    known = state.get(key)
+    if not known:
+        raise DocmostError(f"{key} is not linked to a page yet: push it first")
+    title, url = known.get("title") or key, known.get("url", "")
+    page = dm.page(known["pageId"])
+    if not page:
+        if not known.get("gone"):
+            notify(s, f"🗑 **{title}** is gone from Docmost (deleted?). It was {url}")
+            known["gone"] = True
+            save_state(state_path, state)
+        print(f"gone: {title}")
+        return
+    new = page.get("content") or ""
+    title, url = (page.get("title") or title).strip(), page_url(s["url"], page)
+    if digest(new) == known.get("seen", known.get("remote")) and not known.get("gone"):
+        print(f"no changes: {title}")
+        return
+    who = editor(page)
+    if known.get("seen_text") is not None:
+        notify(s, change_message("✏️", title, url, f"edited in Docmost by {who}", known["seen_text"], new))
+    else:                                       # linked before this version: no earlier text to compare with
+        notify(s, f"✏️ **[{title}]({url})** edited in Docmost by {who}")
+    known.update(seen=digest(new), seen_text=new, gone=False, url=url)
+    save_state(state_path, state)
+    print(f"changed: {title} (edited by {who})")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Markdown file <-> Docmost page")
-    ap.add_argument("command", choices=["spaces", "push", "pull", "url"])
-    ap.add_argument("file", nargs="?")
+    ap.add_argument("command", choices=["spaces", "push", "pull", "url", "check"])
+    ap.add_argument("files", nargs="*", metavar="file", help="the Markdown file (check: one or more)")
     ap.add_argument("--config", help="settings file (default: docmost_sync.ini next to this script)")
     ap.add_argument("--url"), ap.add_argument("--email"), ap.add_argument("--space")
     ap.add_argument("--title", help="push: page title (default: the file's first # heading)")
@@ -263,10 +364,15 @@ def main(argv=None):
     ap.add_argument("--new", action="store_true", help="push: make a new page even if one with this title exists")
     ap.add_argument("--force", action="store_true", help="overwrite edits on the other side")
     ap.add_argument("--insecure", action="store_true", help="accept a self-signed certificate")
+    ap.add_argument("--by", help="the name in the Mattermost messages of a push (default: user@host)")
+    ap.add_argument("--no-notify", action="store_true", help="no Mattermost message this time")
     args = ap.parse_args(argv)
+    args.file = args.files[0] if args.files else None
     try:
-        if args.command != "spaces" and not args.file:
+        if args.command != "spaces" and not args.files:
             raise DocmostError(f"{args.command}: which file?")
+        if args.command in ("push", "pull", "url") and len(args.files) > 1:
+            raise DocmostError(f"{args.command}: one file at a time")
         if args.command == "url":
             known = load_state(os.path.join(os.path.dirname(os.path.abspath(args.file)), STATE_NAME)).get(os.path.basename(args.file))
             if not known:
@@ -280,8 +386,17 @@ def main(argv=None):
                 print(f"{sp.get('slug', ''):20}  {sp.get('name', '')}")
         elif args.command == "push":
             push(dm, s, args.file, args)
-        else:
+        elif args.command == "pull":
             pull(dm, s, args.file, args)
+        else:
+            failed = 0
+            for f in args.files:                # one bad file does not stop the others
+                try:
+                    check(dm, s, f, args)
+                except (DocmostError, OSError) as e:
+                    print(f"docmost_sync: {f}: {e}", file=sys.stderr)
+                    failed += 1
+            return 1 if failed else 0
         return 0
     except (DocmostError, OSError) as e:
         print(f"docmost_sync: {e}", file=sys.stderr)
